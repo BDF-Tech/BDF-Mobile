@@ -1369,11 +1369,217 @@ def fetch_template_items(template_name):
     return f"{added_count} rows added. Default UOM auto-selected."
 
 
+# =========================================================
+# SECURITY: MATERIAL GATE PASS
+# Access comes from the Material Gate Pass role permissions in ERP.
+# =========================================================
+
+GATE_PASS_LIST_FIELDS = [
+    "name", "gate_pass_type", "trip_type", "date", "time", "status", "docstatus",
+    "supplier_name", "from_location", "to_location", "vehicle_number", "driver_name",
+    "checked_out_time",
+]
+
+GATE_PASS_HEADER_FIELDS = (
+    "gate_pass_type", "trip_type", "tanker_direction", "supplier", "purchase_order",
+    "from_location", "to_location", "to_warehouse", "vehicle_number", "driver_name",
+    "seal_number", "cip", "cleaning", "documents", "jack", "stepney",
+    "accepted_by", "verified_by", "remarks",
+)
+
+# Only these masters can be searched from the app. label = text shown next to the ID.
+GATE_PASS_LINKS = {
+    "Supplier": {"label": "supplier_name", "filters": {"disabled": 0}},
+    "Purchase Order": {"label": "supplier_name", "filters": {"docstatus": 1}, "allowed": ["supplier"]},
+    "Location": {"label": None, "filters": {}},
+    "Warehouse": {"label": "warehouse_name", "filters": {"disabled": 0, "is_group": 0}},
+    "Vehicle": {"label": None, "filters": {}, "allowed": ["custom_type"]},
+    "Item": {"label": "item_name", "filters": {"disabled": 0}},
+    "UOM": {"label": None, "filters": {"enabled": 1}},
+    "Employee": {"label": "employee_name", "filters": {"status": "Active"}},
+}
+
+
+def _gate_pass_fields():
+    """tanker_direction only exists on sites that have the Tanker gate pass change."""
+    fields = list(GATE_PASS_LIST_FIELDS)
+    if frappe.get_meta("Material Gate Pass").has_field("tanker_direction"):
+        fields.append("tanker_direction")
+    return fields
+
+
+def _current_employee():
+    return frappe.db.get_value("Employee", {"user_id": frappe.session.user, "status": "Active"}, "name")
+
+
 def _default_company():
     return (
         frappe.defaults.get_user_default("Company")
         or frappe.db.get_single_value("Global Defaults", "default_company")
     )
+
+
+@frappe.whitelist()
+def search_gate_pass_link(doctype, txt="", filters=None):
+    # Pickers return only ID + label from the fixed list above, so the guard
+    # does not need read access to Employee, Supplier and the rest.
+    frappe.has_permission("Material Gate Pass", "create", throw=True)
+
+    config = GATE_PASS_LINKS.get(doctype)
+    if not config:
+        frappe.throw("This list is not available in the app.", frappe.PermissionError)
+
+    conditions = dict(config["filters"])
+    meta = frappe.get_meta(doctype)
+    for key, value in (frappe.parse_json(filters) or {}).items():
+        # Ignore filters the site does not have, e.g. Vehicle.custom_type
+        if key in config.get("allowed", []) and meta.has_field(key) and value:
+            conditions[key] = value
+
+    label = config["label"]
+    or_filters = None
+    if txt:
+        or_filters = {"name": ["like", f"%{txt}%"]}
+        if label:
+            or_filters[label] = ["like", f"%{txt}%"]
+
+    return frappe.get_all(
+        doctype,
+        filters=conditions,
+        or_filters=or_filters,
+        fields=["name", f"{label or 'name'} as label"],
+        order_by="modified desc",
+        limit_page_length=20,
+    )
+
+
+@frappe.whitelist()
+def get_gate_pass_access():
+    """Lets the app hide buttons the user cannot use. The API still enforces this."""
+    return {"can_create": bool(frappe.has_permission("Material Gate Pass", "create"))}
+
+
+@frappe.whitelist()
+def get_gate_passes(scope="today", search=None):
+    """scope: today = dated today, open = any date and still not closed."""
+    filters = {"docstatus": ["<", 2]}
+    if scope == "open":
+        filters["status"] = ["not in", ["Completed", "Rejected"]]
+    else:
+        filters["date"] = today()
+
+    or_filters = None
+    if search:
+        like = ["like", f"%{search}%"]
+        or_filters = {"name": like, "vehicle_number": like, "driver_name": like, "supplier_name": like}
+
+    return frappe.get_list(
+        "Material Gate Pass",
+        filters=filters,
+        or_filters=or_filters,
+        fields=_gate_pass_fields(),
+        order_by="creation desc",
+        limit_page_length=100,
+    )
+
+
+@frappe.whitelist()
+def get_gate_pass(name):
+    doc = frappe.get_doc("Material Gate Pass", name)
+    doc.check_permission("read")
+    data = doc.as_dict(convert_dates_to_str=True)
+
+    employee_ids = {
+        doc.get(field)
+        for field in ("security_guard", "accepted_by", "verified_by", "return_security_guard")
+        if doc.get(field)
+    }
+    data["can_submit"] = bool(frappe.has_permission("Material Gate Pass", "submit", doc=doc))
+    data["employee_names"] = (
+        dict(frappe.get_all("Employee", filters={"name": ["in", list(employee_ids)]},
+                            fields=["name", "employee_name"], as_list=True))
+        if employee_ids else {}
+    )
+    return data
+
+
+@frappe.whitelist()
+def create_gate_pass(data, submit=0):
+    data = frappe.parse_json(data) or {}
+    doc = frappe.new_doc("Material Gate Pass")
+    doc.update({key: data.get(key) for key in GATE_PASS_HEADER_FIELDS if data.get(key) not in (None, "")})
+    doc.naming_series = "GATE-.YYYY.-.#####"
+    doc.company = _default_company()
+    doc.date = today()
+    doc.status = "Draft"
+    doc.checked_out_time = now_datetime()
+    doc.security_guard = _current_employee()
+
+    for row in data.get("items") or []:
+        source = row.get("item_source") or "Item with ERP"
+        if flt(row.get("qty")) <= 0:
+            frappe.throw("Qty must be greater than zero for every item.")
+        if source == "Item with ERP" and not row.get("item_code"):
+            frappe.throw("Please select an item for every ERP row.")
+        if source != "Item with ERP" and not row.get("item_name"):
+            frappe.throw("Please enter the item name for every non-ERP row.")
+        doc.append("items", {
+            "item_source": source,
+            "item_code": row.get("item_code") if source == "Item with ERP" else None,
+            "item_name": row.get("item_name"),
+            "qty": flt(row.get("qty")),
+            "uom": row.get("uom"),
+            "remarks": row.get("remarks"),
+        })
+
+    doc.insert()
+    if frappe.utils.cint(submit):
+        doc.submit()
+
+    return {"status": "success", "name": doc.name, "docstatus": doc.docstatus}
+
+
+@frappe.whitelist()
+def submit_gate_pass(name):
+    doc = frappe.get_doc("Material Gate Pass", name)
+    if doc.docstatus != 0:
+        frappe.throw("Only a draft gate pass can be submitted.")
+    doc.submit()
+    return {"status": "success", "name": doc.name, "docstatus": doc.docstatus}
+
+
+@frappe.whitelist()
+def update_gate_pass_status(name, status, return_remarks=None):
+    """Same status rules as the Actions buttons on the Material Gate Pass form."""
+    doc = frappe.get_doc("Material Gate Pass", name)
+    # db_set below skips the permission check, so require submit rights here.
+    doc.check_permission("submit")
+    if doc.docstatus != 1:
+        frappe.throw("Please submit the gate pass first.")
+
+    current = doc.status
+    is_return_trip = doc.trip_type == "Return Trip"
+    allowed = (
+        (status == "In Transit" and current in ("Draft", "Checked Out"))
+        or (status == "Returned" and is_return_trip and current in ("In Transit", "Checked Out"))
+        or (status == "Completed" and current not in ("Completed", "Rejected"))
+    )
+    if not allowed:
+        frappe.throw(f"Cannot change status from {current} to {status}.")
+
+    values = {"status": status}
+    if status == "Returned":
+        values["return_checked_in_time"] = now_datetime()
+        values["return_security_guard"] = _current_employee()
+        if return_remarks:
+            values["return_remarks"] = return_remarks
+
+    # db_set because these fields are not editable after submit. It skips the
+    # version log, so record who changed the status as a comment.
+    doc.db_set(values)
+    doc.add_comment("Info", f"Marked {status} from the mobile app by {frappe.session.user}")
+
+    return {"status": "success", "name": doc.name, "gate_pass_status": status}
 
 
 # =========================================================
