@@ -1,6 +1,8 @@
 from mobile.mobile.doctype.tanker_weight_log.tanker_weight_log import capture_scale_data
 import frappe
 import json
+import re
+from mobile.app_access import access_for
 from frappe.utils import today, add_days, get_first_day, get_last_day, getdate, flt, formatdate
 from frappe.utils.nestedset import get_descendants_of
 from erpnext.accounts.party import get_dashboard_info
@@ -852,6 +854,8 @@ def get_user_info():
         "from_roles": from_roles,
         "full_name": full_name,
         "email": user,
+        # which features the user may use, from their ERP permissions (mobile/app_access.py)
+        "access": access_for(user),
     }
 
     if "driver" in dashboards:
@@ -1417,6 +1421,71 @@ def _default_company():
         frappe.defaults.get_user_default("Company")
         or frappe.db.get_single_value("Global Defaults", "default_company")
     )
+
+
+# =========================================================
+# SECURITY: VEHICLE MOVEMENT LOG (view only)
+# The guard sees which vehicle went out with which driver / helper and when it came back.
+# Access = read on Vehicle Movement Log, given to the security role in Role Permission Manager.
+# =========================================================
+
+VML_LIST_FIELDS = ["name", "date_and_time", "vehicle", "route", "shift", "purpose", "driver", "driver_name", "helper",
+                   "datetime_xacd", "vehicle_in_time", "workflow_state", "total_invoice_crates"]
+VML_HIDDEN_STATES = ["Cancelled", "Delete"]
+
+
+def _vml_row(r):
+    return {
+        "name": r.name, "date_and_time": str(r.date_and_time or ""), "vehicle": r.vehicle, "route": r.route,
+        "shift": r.shift, "purpose": r.purpose, "driver": r.driver, "driver_name": r.driver_name, "helper": r.helper,
+        "out_time": str(r.datetime_xacd or ""), "in_time": str(r.vehicle_in_time or ""),
+        "status": r.workflow_state, "total_crates": flt(r.total_invoice_crates),
+    }
+
+
+@frappe.whitelist()
+def get_security_vmls(scope="today", search=None):
+    """scope: today = trips dated today; road = gone out and not back yet (any date)."""
+    filters = {"workflow_state": ["not in", VML_HIDDEN_STATES]}
+    if scope == "road":
+        filters.update({"datetime_xacd": ["is", "set"], "vehicle_in_time": ["is", "not set"],
+                        "workflow_state": ["not in", VML_HIDDEN_STATES + ["Submitted"]]})
+    else:
+        filters["date_and_time"] = ["between", [f"{today()} 00:00:00", f"{today()} 23:59:59"]]
+    or_filters = None
+    if search:
+        like = ["like", f"%{search}%"]
+        or_filters = {"name": like, "vehicle": like, "driver_name": like, "helper": like, "route": like}
+    rows = frappe.get_list("Vehicle Movement Log", filters=filters, or_filters=or_filters, fields=VML_LIST_FIELDS,
+                           order_by="date_and_time desc, creation desc", limit_page_length=100)
+    return [_vml_row(r) for r in rows]
+
+
+@frappe.whitelist()
+def get_security_vml(name):
+    doc = frappe.get_doc("Vehicle Movement Log", name)
+    doc.check_permission("read")
+    out = _vml_row(doc)
+    # the driver's phone, only if the user may read the Driver
+    phone = None
+    if doc.driver and frappe.has_permission("Driver", "read"):
+        rows = frappe.get_list("Driver", filters={"name": doc.driver}, fields=["cell_number"], limit_page_length=1)
+        phone = rows[0].cell_number if rows else None
+    out.update({
+        "driver_phone": phone,
+        "remark": doc.remark,
+        "invoices": [{"sales_invoice": d.sales_invoice, "stock_entry": d.stock_entry, "customer_name": d.customer_name,
+                      "crates_out": flt(d.total_crate_out), "balance": flt(d.balance_crate)} for d in doc.crate_summary],
+        "loose_crates": [{"crate": d.crate_item, "crates_out": flt(d.crates_out), "balance": flt(d.balance)}
+                         for d in doc.loose_crate_detail],
+        "security_crates_in": flt(doc.get("security_total_crates_in")),
+        "security_loose_in": [{"crate": d.crate_type, "crates_in": flt(d.crates_in)}
+                              for d in (doc.get("security_loose_crate_entries") or [])],
+        "crew_changes": [{"type": d.change_type, "on": str(d.changed_on or ""), "stage": d.trip_stage,
+                          "from_driver": d.from_driver, "to_driver": d.to_driver, "from_vehicle": d.from_vehicle,
+                          "to_vehicle": d.to_vehicle, "reason": d.reason} for d in (doc.get("crew_changes") or [])],
+    })
+    return out
 
 
 @frappe.whitelist()
@@ -2416,12 +2485,28 @@ def get_franchise_item_ledger(item_code, start=0):
 def _fpos_bill(doc):
     out = _fpos_bill_row(doc)
     out["franchise_name"] = doc.franchise_name
+    # receipt header for the Bluetooth printer: same as the Franchise Bill print format
+    fr = frappe.db.get_value("Customer", doc.franchise, ["customer_name", "primary_address", "mobile_no", "gstin",
+                                                         "food_license_number"], as_dict=True) or {}
+    out["shop"] = {
+        "name": fr.get("customer_name") or doc.franchise_name,
+        "address": _fpos_receipt_address(fr.get("primary_address")),
+        "phone": fr.get("mobile_no"), "gstin": fr.get("gstin"), "fssai": fr.get("food_license_number"),
+    }
+    out["footer"] = frappe.db.get_single_value("Franchise POS Settings", "bill_footer")
     out["items"] = [{"item_code": d.item_code, "item_name": d.item_name, "uom": d.uom, "qty": flt(d.qty),
                      "rate": flt(d.rate), "amount": flt(d.amount)} for d in doc.items]
     out["pdf_url"] = ("/api/method/frappe.utils.print_format.download_pdf?doctype=" + frappe.utils.quote(FPOS_SALE)
                       + "&name=" + frappe.utils.quote(doc.name) + "&format=" + frappe.utils.quote(FPOS_BILL_FORMAT)
                       + "&no_letterhead=1")
     return out
+
+
+def _fpos_receipt_address(html):
+    """Customer.primary_address as one short line for a 2-inch receipt: no phone / email (printed apart), no country."""
+    lines = [" ".join(frappe.utils.strip_html(l).split()) for l in re.split(r"<br\s*/?>|\n", html or "")]
+    keep = [l for l in lines if l and l.lower() != "india" and not re.match(r"(phone|mobile|email|fax)\s*:", l, re.I)]
+    return ", ".join(keep)
 
 
 def _fpos_get_bill(name, customer):
