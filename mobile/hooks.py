@@ -192,3 +192,6 @@ scheduler_events = {
         ]
     }
 }
+# App Error Log: every failed mobile.api call (who, which API, what was sent, the error)
+after_request = ["mobile.app_error_log.after_request"]
+default_log_clearing_doctypes = {"App Error Log": 30}
