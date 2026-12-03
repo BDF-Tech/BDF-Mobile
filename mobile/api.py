@@ -1432,24 +1432,89 @@ def _default_company():
 VML_LIST_FIELDS = ["name", "date_and_time", "vehicle", "route", "shift", "purpose", "driver", "driver_name", "helper",
                    "datetime_xacd", "vehicle_in_time", "workflow_state", "total_invoice_crates"]
 VML_HIDDEN_STATES = ["Cancelled", "Delete"]
+VML_ACTIVE_STATES = ["Dispatch Loading", "Gate Check", "Submitted", "Vehicle Returned"]
+VML_ACTIVE_DAYS = 2  # "Active" = still moving and planned in the last 2 days (old trips never closed are left out)
+
+# Trip stages shown in the app, in order. Workflow: ... Gate Check -> Submitted (vehicle out) -> Vehicle Returned
+# -> Completed. Older trips were closed as "Submitted" again after the return; the change history tells those apart.
+VML_STAGES = [
+    ("planned", "Planned"), ("loading", "Loading"), ("gate", "Gate check"),
+    ("road", "On road"), ("returned", "Returned"), ("closed", "Completed"),
+]
+VML_STATE_STAGE = {"Route Planning": "planned", "Dispatch Loading": "loading", "Gate Check": "gate",
+                   "Vehicle Returned": "returned", "Completed": "closed"}
 
 
-def _vml_row(r):
+def _vml_history(names):
+    """{trip: [(from_state, to_state, time, user)]} oldest first, from the trip's change history.
+    Called only for trips the user may already read (get_list / check_permission above it)."""
+    if not names:
+        return {}
+    out = {}
+    for v in frappe.get_all("Version", filters={"ref_doctype": "Vehicle Movement Log", "docname": ["in", list(names)],
+                                                "data": ["like", '%"workflow_state"%']},
+                            fields=["docname", "creation", "owner", "data"], order_by="creation asc"):
+        for c in (frappe.parse_json(v.data) or {}).get("changed") or []:
+            if c[0] == "workflow_state":
+                out.setdefault(v.docname, []).append((c[1], c[2], v.creation, v.owner))
+    return out
+
+
+def _vml_stage(state, history, in_time=None):
+    if state in VML_HIDDEN_STATES:
+        return "cancelled"
+    if state == "Submitted":
+        returned = in_time or any(to == "Vehicle Returned" for _f, to, _t, _u in history or [])
+        return "closed" if returned else "road"
+    return VML_STATE_STAGE.get(state, "planned")
+
+
+def _vml_row(r, history=None):
+    stage = _vml_stage(r.workflow_state, history, r.vehicle_in_time)
     return {
         "name": r.name, "date_and_time": str(r.date_and_time or ""), "vehicle": r.vehicle, "route": r.route,
         "shift": r.shift, "purpose": r.purpose, "driver": r.driver, "driver_name": r.driver_name, "helper": r.helper,
         "out_time": str(r.datetime_xacd or ""), "in_time": str(r.vehicle_in_time or ""),
         "status": r.workflow_state, "total_crates": flt(r.total_invoice_crates),
+        "stage": stage, "stage_label": dict(VML_STAGES).get(stage, "Cancelled"),
     }
+
+
+def _vml_timeline(doc, history):
+    """Each stage with when it happened and who did it (the last time, if the trip was sent back)."""
+    when = {"planned": (doc.creation, doc.owner)}
+    for frm, to, at, user in history:
+        if to == "Submitted":
+            key = "closed" if frm == "Vehicle Returned" else "road"
+        else:
+            key = VML_STATE_STAGE.get(to)
+        if not key:
+            continue
+        when[key] = (at, user)
+        # sent back: the later steps did not happen (yet)
+        order = [k for k, _l in VML_STAGES]
+        for later in order[order.index(key) + 1:]:
+            when.pop(later, None)
+    if doc.datetime_xacd and "road" not in when and doc.workflow_state == "Submitted":
+        when["road"] = (doc.datetime_xacd, None)
+    if doc.vehicle_in_time and "returned" not in when:
+        when["returned"] = (doc.vehicle_in_time, None)
+    names = {}
+    return [
+        {"stage": key, "label": label, "time": str(when[key][0]) if key in when else "",
+         "by": names.setdefault(when[key][1], frappe.utils.get_fullname(when[key][1])) if key in when and when[key][1] else ""}
+        for key, label in VML_STAGES
+    ]
 
 
 @frappe.whitelist()
 def get_security_vmls(scope="today", search=None):
-    """scope: today = trips dated today; road = gone out and not back yet (any date)."""
+    """scope: today = trips dated today; road = active (loading, gate check, on road, returned not closed)
+    and planned in the last VML_ACTIVE_DAYS days."""
     filters = {"workflow_state": ["not in", VML_HIDDEN_STATES]}
     if scope == "road":
-        filters.update({"datetime_xacd": ["is", "set"], "vehicle_in_time": ["is", "not set"],
-                        "workflow_state": ["not in", VML_HIDDEN_STATES + ["Submitted"]]})
+        filters.update({"workflow_state": ["in", VML_ACTIVE_STATES],
+                        "date_and_time": [">=", f"{add_days(today(), -VML_ACTIVE_DAYS)} 00:00:00"]})
     else:
         filters["date_and_time"] = ["between", [f"{today()} 00:00:00", f"{today()} 23:59:59"]]
     or_filters = None
@@ -1458,14 +1523,24 @@ def get_security_vmls(scope="today", search=None):
         or_filters = {"name": like, "vehicle": like, "driver_name": like, "helper": like, "route": like}
     rows = frappe.get_list("Vehicle Movement Log", filters=filters, or_filters=or_filters, fields=VML_LIST_FIELDS,
                            order_by="date_and_time desc, creation desc", limit_page_length=100)
-    return [_vml_row(r) for r in rows]
+    history = _vml_history([r.name for r in rows if r.workflow_state == "Submitted"])
+    out = [_vml_row(r, history.get(r.name)) for r in rows]
+    if scope == "road":
+        out = [r for r in out if r["stage"] != "closed"]
+    return out
 
 
 @frappe.whitelist()
 def get_security_vml(name):
     doc = frappe.get_doc("Vehicle Movement Log", name)
     doc.check_permission("read")
-    out = _vml_row(doc)
+    history = _vml_history([doc.name]).get(doc.name, [])
+    out = _vml_row(doc, history)
+    out["timeline"] = _vml_timeline(doc, history)
+    # for the printed gate slip
+    company = _default_company()
+    out["company_name"] = (frappe.db.get_value("Company", company, "company_name") if company else None) or company
+    out["printed_by"] = frappe.utils.get_fullname(frappe.session.user)
     # the driver's phone, only if the user may read the Driver
     phone = None
     if doc.driver and frappe.has_permission("Driver", "read"):
@@ -1564,6 +1639,9 @@ def get_gate_pass(name):
         if doc.get(field)
     }
     data["can_submit"] = bool(frappe.has_permission("Material Gate Pass", "submit", doc=doc))
+    # for the printed gate slip
+    data["company_name"] = (frappe.db.get_value("Company", doc.company, "company_name") if doc.company else None) or doc.company
+    data["printed_by"] = frappe.utils.get_fullname(frappe.session.user)
     data["employee_names"] = (
         dict(frappe.get_all("Employee", filters={"name": ["in", list(employee_ids)]},
                             fields=["name", "employee_name"], as_list=True))
