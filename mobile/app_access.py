@@ -20,6 +20,8 @@ FEATURES = {
 	"pos_day_close": ("customer", "POS: close the day", "Franchise Day Close", "submit"),
 	"pos_deliveries": ("customer", "POS: confirm BDF deliveries", "Franchise Stock Receipt", "submit"),
 	"pos_stock": ("customer", "POS: stock book", "Franchise Stock Ledger", "read"),
+	"pos_own_items": ("customer", "POS: own items (list / MRP)", "Franchise Item", "create"),
+	"pos_own_stock": ("customer", "POS: own items stock in", "Franchise Item Receipt", "submit"),
 	# complaints (everyone who raises them)
 	"complaint_raise": ("all", "Raise a complaint", "Customer Complaint", "create"),
 	"complaints": ("all", "My complaints", "Customer Complaint", "read"),
