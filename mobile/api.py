@@ -2563,7 +2563,16 @@ def get_franchise_pos_items():
             "rate_per_kg": flt(rate / kg, 2) if kg else None,
             "balance_kg": flt(qty * kg, 3) if kg else None,
         })
-    items.sort(key=lambda x: (x["balance"] <= 0, x["own"], x["item_name"] or ""))
+    # billing order: BDF items first, then the shop's own items; in each, the shop's best sellers first
+    # (times sold in the last 30 days), items out of stock after those in stock, then A-Z
+    sold = dict(frappe.db.sql(
+        """select i.item_code, count(*) from `tabFranchise Sale Item` i
+        join `tabFranchise Sale` s on s.name = i.parent
+        where s.franchise = %s and s.docstatus = 1 and s.is_return = 0 and s.posting_date >= %s
+        group by i.item_code""", (customer, add_days(today(), -30))))
+    for x in items:
+        x["sold_30d"] = cint(sold.get(x["item_code"]))
+    items.sort(key=lambda x: (x["own"], x["balance"] <= 0, -x["sold_30d"], x["item_name"] or ""))
     out["items"] = items
     out["stock_value"] = flt(sum(x["value"] for x in items), 2)
     return out
@@ -2683,6 +2692,10 @@ def _fpos_bill(doc):
         "phone": fr.get("mobile_no"), "gstin": fr.get("gstin"), "fssai": fr.get("food_license_number"),
     }
     out["footer"] = frappe.db.get_single_value("Franchise POS Settings", "bill_footer")
+    # logo on top of the receipt (Franchise POS Settings): url None = the BDF logo in the app
+    logo = frappe.db.get_value("Franchise POS Settings", None, ["print_logo", "bill_logo"], as_dict=True) or {}
+    show = logo.get("print_logo")  # None until the settings are saved once: the default is to print it
+    out["logo"] = {"print": 1 if show is None else cint(show), "url": logo.get("bill_logo") or None}
     out["items"] = [{"item_code": d.item_code, "item_name": d.item_name, "uom": d.uom, "qty": flt(d.qty),
                      "rate": flt(d.rate), "amount": flt(d.amount), "own": cint(d.item_doctype == FPOS_OWN_ITEM),
                      "weight_kg": flt(d.weight_kg) or None,
@@ -2837,7 +2850,9 @@ def get_franchise_day_close(date=None):
     if done:
         doc = frappe.get_doc(FPOS_CLOSE, done[0].name)
         rows, sales, cash = doc.items, doc, doc
-        out.update({"closed": True, "name": doc.name, "remarks": doc.remarks, "auto_closed": cint(doc.auto_closed)})
+        out.update({"closed": True, "name": doc.name, "remarks": doc.remarks, "auto_closed": cint(doc.auto_closed),
+                    "missed_bill": doc.missed_bill, "missed_amount": flt(doc.missed_amount),
+                    "missed_payment_mode": doc.missed_payment_mode or "Cash"})
     else:
         rows = fpos_stock.day_figures(customer, day)
         sales = fpos_stock.day_sales(customer, day)
@@ -2849,12 +2864,15 @@ def get_franchise_day_close(date=None):
             out["blocked_reason"] = "A later day is already closed."
 
     loose = fpos_stock.loose_items(customer)
+    # MRP: the app works out the value of "sold without bill" (billed at MRP when the day closes)
+    mrp = {} if done else fpos_stock.get_mrp([r.item_code for r in rows], day)
     out["items"] = [{
         "item_code": r.item_code, "item_name": r.item_name, "uom": r.uom,
         "own": cint(r.get("item_doctype") == FPOS_OWN_ITEM), "kg_per_unit": loose.get(r.item_code),
         "opening_qty": flt(r.opening_qty), "received_qty": flt(r.received_qty), "sold_qty": flt(r.sold_qty),
         "returned_qty": flt(r.returned_qty), "expected_qty": flt(r.expected_qty),
-        "wastage_qty": flt(r.get("wastage_qty")),
+        "wastage_qty": flt(r.get("wastage_qty")), "missed_qty": flt(r.get("missed_qty")),
+        "rate": flt(mrp.get(r.item_code)),
         "actual_qty": flt(r.get("actual_qty")) if done else flt(r.expected_qty),
         "difference_qty": flt(r.get("difference_qty")),
     } for r in rows]
@@ -2870,7 +2888,8 @@ def get_franchise_day_close(date=None):
 @frappe.whitelist(methods=["POST"])
 def submit_franchise_day_close(data):
     """Close the day. data = {posting_date, remarks, counted_cash, cash_handed_over, cash_remarks,
-    items: [{item_code, wastage_qty, actual_qty}]}. Opening / received / sold / expected cash are always worked
+    missed_payment_mode (Cash / UPI), items: [{item_code, wastage_qty, missed_qty, actual_qty}]}.
+    missed_qty = sold without bill: one bill is made for it at MRP. Opening / received / sold / expected cash are always worked
     out by the server."""
     customer = _fpos_franchise(FPOS_CLOSE, "create")
     data = _fpos_json(data)
@@ -2883,8 +2902,9 @@ def submit_franchise_day_close(data):
         "counted_cash": flt(data.get("counted_cash")),
         "cash_handed_over": flt(data.get("cash_handed_over")),
         "cash_remarks": (data.get("cash_remarks") or "").strip() or None,
+        "missed_payment_mode": "UPI" if data.get("missed_payment_mode") == "UPI" else "Cash",
         "items": [{"item_code": r.get("item_code"), "wastage_qty": flt(r.get("wastage_qty")),
-                   "actual_qty": flt(r.get("actual_qty"))} for r in (data.get("items") or []) if r.get("item_code")],
+                   "missed_qty": flt(r.get("missed_qty")), "actual_qty": flt(r.get("actual_qty"))} for r in (data.get("items") or []) if r.get("item_code")],
     })
     doc.insert()
     doc.submit()
