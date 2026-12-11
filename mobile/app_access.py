@@ -30,6 +30,7 @@ FEATURES = {
 	"crate_delivery": ("driver", "Deliver crates", "Crate Delivery", "create"),
 	# dispatch
 	"dispatch_trips": ("dispatch", "Trips today", "Vehicle Movement Log", "read"),
+	"dispatch_plan_trips": ("dispatch", "Trip schedule (create VMLs)", "Vehicle Movement Log", "create"),
 	# security
 	"gate_pass": ("security", "Gate passes", "Material Gate Pass", "read"),
 	"gate_pass_create": ("security", "New gate pass", "Material Gate Pass", "create"),

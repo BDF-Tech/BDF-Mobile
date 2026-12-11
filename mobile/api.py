@@ -1224,6 +1224,133 @@ def get_dispatch_driver_balances():
 
 
 # =========================================================
+# DISPATCH: TRIP SCHEDULE (daily driver / helper plan → VMLs at Route Planning)
+# =========================================================
+
+# A vehicle / driver / route is busy for a shift when it already has an open trip on the same date and shift.
+# (Old trips are rarely closed in the ERP, so "open on any date" would mark everything busy.)
+TRIP_OPEN_STATES = ("Route Planning", "Dispatch Loading", "Gate Check", "Submitted")
+
+
+def _open_trips_on(date):
+    return frappe.get_list(
+        "Vehicle Movement Log",
+        filters={"date_and_time": ["between", [f"{date} 00:00:00", f"{date} 23:59:59"]],
+                 "workflow_state": ["in", TRIP_OPEN_STATES]},
+        fields=["name", "vehicle", "driver", "route", "shift", "workflow_state"],
+        limit_page_length=0,
+    )
+
+
+@frappe.whitelist()
+def get_trip_plan_options(date=None):
+    """For the trip schedule screen: routes (with their default vehicle / driver), vehicles, active drivers,
+    and the trips already on the date (shown as the first cards; only Route Planning ones can be edited)."""
+    _require("dispatch")
+    date = str(getdate(date or today()))
+    routes = frappe.get_list("Route Master", filters={"enable": 1}, fields=["name", "vehicle", "driver"],
+                             order_by="name asc", limit_page_length=0)
+    vehicles = frappe.get_list("Vehicle", fields=["name", "license_plate"], order_by="name asc", limit_page_length=0)
+    drivers = frappe.get_list("Driver", filters={"status": "Active"}, fields=["name", "full_name", "cell_number"],
+                              order_by="full_name asc", limit_page_length=0)
+    trips = frappe.get_list(
+        "Vehicle Movement Log",
+        filters={"date_and_time": ["between", [f"{date} 00:00:00", f"{date} 23:59:59"]],
+                 "workflow_state": ["not in", ("Cancelled", "Delete")]},
+        fields=["name", "date_and_time", "route", "vehicle", "driver", "driver_name", "helper", "shift", "workflow_state"],
+        order_by="date_and_time asc, creation asc",
+        limit_page_length=0,
+    )
+    for t in trips:
+        t["date_and_time"] = str(t.date_and_time) if t.date_and_time else None
+        t["editable"] = t.workflow_state == "Route Planning" and frappe.has_permission(
+            "Vehicle Movement Log", "write", doc=t.name)
+    return {"date": date, "routes": routes, "vehicles": vehicles, "drivers": drivers, "trips": trips,
+            "open_states": TRIP_OPEN_STATES}
+
+
+@frappe.whitelist()
+def save_planned_trips(trips):
+    """Rows without `name` make a new Vehicle Movement Log (starts at Route Planning); rows with `name` update
+    that trip, only while it is still at Route Planning. Each row is saved on its own: a bad row is reported back
+    and does not stop the others. A vehicle, driver or route can be used once per date + shift
+    (open trips already in the ERP count too)."""
+    _require("dispatch")
+    rows = json.loads(trips) if isinstance(trips, str) else (trips or [])
+    if not rows:
+        frappe.throw("Nothing to save.")
+
+    editing = {r.get("name") for r in rows if r.get("name")}
+    taken = {}  # (date, shift, field, value) -> trip name
+    held = {}   # trip name -> its keys in taken (to release while that trip is being edited)
+
+    def load_day(day):
+        if ("loaded", day) in taken:
+            return
+        taken[("loaded", day)] = True
+        for t in _open_trips_on(day):
+            for field in ("vehicle", "driver", "route"):
+                if t.get(field):
+                    key = (day, t.shift, field, t.get(field))
+                    held.setdefault(t.name, []).append(key)
+                    if t.name not in editing:  # trips being edited claim their new values below
+                        taken.setdefault(key, t.name)
+
+    results = []
+    for i, r in enumerate(rows, start=1):
+        r = frappe._dict(r)
+        missing = [label for key, label in (("date_and_time", "Date & time"), ("route", "Route"),
+                   ("vehicle", "Vehicle"), ("driver", "Driver"), ("shift", "Shift")) if not r.get(key)]
+        if missing:
+            results.append({"row": i, "ok": False, "name": r.name, "error": "Missing: " + ", ".join(missing)})
+            continue
+
+        day = str(getdate(r.date_and_time))
+        load_day(day)
+        shown = {"driver": frappe.db.get_value("Driver", r.driver, "full_name") or r.driver}
+        clash = [f"{label} {shown.get(field, r.get(field))} is already on {taken[(day, r.shift, field, r.get(field))]} ({r.shift})"
+                 for field, label in (("vehicle", "Vehicle"), ("driver", "Driver"), ("route", "Route"))
+                 if taken.get((day, r.shift, field, r.get(field)), r.name) != r.name]
+        if clash:
+            results.append({"row": i, "ok": False, "name": r.name, "error": "\n".join(clash)})
+            continue
+
+        frappe.db.savepoint("plan_trip")
+        try:
+            values = {
+                "date_and_time": r.date_and_time,
+                "route": r.route,
+                "vehicle": r.vehicle,
+                "driver": r.driver,
+                "helper": (r.get("helper") or "").strip(),
+                "shift": r.shift,
+            }
+            if r.name:
+                doc = frappe.get_doc("Vehicle Movement Log", r.name)
+                if doc.workflow_state != "Route Planning":
+                    frappe.throw(f"{doc.name} is at {doc.workflow_state}. Only Route Planning trips can be changed.")
+                doc.update(values)
+                doc.save()
+            else:
+                doc = frappe.get_doc({"doctype": "Vehicle Movement Log", **values})
+                doc.insert()
+            for field in ("vehicle", "driver", "route"):
+                taken[(day, r.shift, field, r.get(field))] = doc.name
+            results.append({"row": i, "ok": True, "name": doc.name, "updated": bool(r.name),
+                            "workflow_state": doc.get("workflow_state")})
+        except Exception as e:
+            frappe.db.rollback(save_point="plan_trip")
+            frappe.clear_messages()
+            if r.name:  # the trip keeps its old values
+                for key in held.get(r.name, []):
+                    taken.setdefault(key, r.name)
+            results.append({"row": i, "ok": False, "name": r.name,
+                            "error": re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>|</li>|</p>", "\n", str(e))).strip()
+                            or "Could not save the trip."})
+    return results
+
+
+# =========================================================
 # CUSTOMER CRATE ENDPOINTS
 # =========================================================
 
