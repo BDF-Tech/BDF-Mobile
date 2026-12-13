@@ -3,6 +3,7 @@
 Server side: `after_request` (hooks.py) looks at each finished `mobile.api.*` request and logs the failed ones
 (HTTP 4xx/5xx, or HTTP 200 with the app's {"status": "error"} envelope). No API needs changing.
 App side: `log_app_error` takes the errors that never reached the server (no internet, timeouts, app crashes).
+Logins: `on_login` (hooks.py) adds one row (Source = Login) each time someone logs in from the app, with its version.
 """
 import json
 import re
@@ -58,8 +59,32 @@ def log_app_error(api=None, error_type=None, error_message=None, status_code=Non
 	return "ok"
 
 
-def _insert(**values):
-	user = frappe.session.user if frappe.session.user != "Guest" else None
+def on_login(login_manager):
+	"""A login from the mobile app: which app version the user has (one row per login, Source = Login)."""
+	try:
+		request = getattr(frappe.local, "request", None)
+		if not request:
+			return
+		version = (request.headers.get("X-App-Version") or "").strip()
+		# the app sends its version since 1.0.4; older apps (e.g. the Play Store one from July) are known by Dio's "Dart/..." user agent
+		if not version and not (request.headers.get("User-Agent") or "").startswith("Dart/"):
+			return  # the web desk, not the app
+		_insert(
+			user=login_manager.user,
+			api="login",
+			error_type="Login",
+			error_message=f"Logged in with app version {version or 'unknown (old app)'}",
+			source="Login",
+			**({} if version else {"app_version": "Old app"}),  # so it shows in the version filter too
+			commit=False,  # saved with the login itself
+		)
+	except Exception:
+		frappe.logger("app_error_log").error("could not log app login", exc_info=True)
+
+
+def _insert(user=None, commit=True, **values):
+	if user is None:
+		user = frappe.session.user if frappe.session.user != "Guest" else None
 	headers = frappe.local.request.headers if getattr(frappe.local, "request", None) else {}
 	doc = frappe.get_doc({
 		"doctype": DOCTYPE,
@@ -73,7 +98,8 @@ def _insert(**values):
 	})
 	# a system log, like Frappe's own Error Log: written whatever the user's own permissions are
 	doc.insert(ignore_permissions=True)
-	frappe.db.commit()  # the failed request was rolled back; the log must stay
+	if commit:
+		frappe.db.commit()  # the failed request was rolled back; the log must stay
 
 
 def _customer(user):

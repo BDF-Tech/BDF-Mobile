@@ -182,6 +182,15 @@ def get_item_list():
                 "is_mandatory": is_mandatory
             })
 
+        # how often this customer ordered each item in the last 90 days: the app puts the most ordered groups first
+        ordered = dict(frappe.db.sql(
+            """select i.item_code, count(distinct i.parent) from `tabSales Order Item` i
+            join `tabSales Order` s on s.name = i.parent
+            where s.customer = %s and s.docstatus = 1 and s.transaction_date >= %s
+            group by i.item_code""", (customer_id, add_days(today(), -90))))
+        for x in result:
+            x["ordered_90d"] = cint(ordered.get(x["item_code"]))
+
         category_priority = {"Milk FG": 1, "Dahi FG": 2, "Paneer FG": 3}
         result.sort(key=lambda x: (category_priority.get(x.get("item_group"), 999), x.get("item_name", "")))
         return result
@@ -2537,6 +2546,7 @@ FPOS_LEDGER = "Franchise Stock Ledger"
 FPOS_RECEIPT = "Franchise Stock Receipt"
 FPOS_BILL_FORMAT = "Franchise Bill"
 FPOS_OWN_ITEM = "Franchise Item"
+FPOS_CATALOG = "Franchise Catalog Item"
 FPOS_OWN_RECEIPT = "Franchise Item Receipt"
 FPOS_DISCOUNT_REASONS = ["Regular customer", "Damaged pack", "Near expiry", "Other"]
 FPOS_OWN_UOMS = ["Nos", "Packet", "Box", "Kg", "Gram", "Litre"]
@@ -2653,9 +2663,12 @@ def get_franchise_pos_home():
 @frappe.whitelist()
 def get_franchise_pos_items():
     """Every BDF item the franchise has ever received and all its own items, with MRP and stock in hand.
-    Loose items (sold by weight) carry kg_per_unit. Used by billing and by the stock screen."""
+    Loose items (sold by weight) carry kg_per_unit. Used by billing and by the stock screen.
+    An item with stock at two MRPs (old packs, new packs) comes twice, once per MRP: key = "code@mrp",
+    rate_note = "Old MRP" / "New MRP". Billing sends the line's rate back."""
     customer = _fpos_franchise(FPOS_LEDGER)
-    balances = fpos_stock.get_balances(customer)
+    by_rate = fpos_stock.get_rate_balances(customer)
+    balances = {c: flt(sum(d.values()), 3) for c, d in by_rate.items()}
     own = frappe.get_list(FPOS_OWN_ITEM, filters={"franchise": customer}, pluck="name", limit_page_length=0) \
         if frappe.has_permission(FPOS_OWN_ITEM, "read") else []
     codes = set(balances) | set(own)
@@ -2665,6 +2678,8 @@ def get_franchise_pos_items():
         "allow_negative_stock": cint(settings.allow_negative_stock),
         "max_discount_percent": flt(settings.max_discount_percent),
         "discount_reasons": FPOS_DISCOUNT_REASONS,
+        # kept on the tablet, so a bill can be made and printed with no internet
+        "franchise": customer, "bill_head": dict(_fpos_bill_head(), shop=_fpos_shop(customer)),
     }
     if not codes:
         return out
@@ -2678,18 +2693,25 @@ def get_franchise_pos_items():
         qty = flt(balances.get(code), 3)
         if i.disabled and qty <= 0:
             continue
-        rate = flt(mrp.get(code))
         kg = loose.get(code) if not i.own else None
-        items.append({
-            "item_code": code, "item_name": i.item_name, "uom": i.uom, "image": i.image,
-            "item_group": i.item_group, "mrp": rate, "balance": qty, "value": flt(max(qty, 0) * rate, 2),
-            "own": cint(i.own), "barcode": i.get("barcode"), "disabled": cint(i.disabled),
-            "decimals": cint(bool(kg) or (i.own and i.uom in fpos_stock.PART_UOMS)),
-            # loose sale: price and stock per kg (e.g. 0.9 of a 5 kg pack = 4.5 kg)
-            "loose": cint(bool(kg)), "kg_per_unit": flt(kg) if kg else None,
-            "rate_per_kg": flt(rate / kg, 2) if kg else None,
-            "balance_kg": flt(qty * kg, 3) if kg else None,
-        })
+        rates = by_rate.get(code, {})
+        have = fpos_stock.rates_in_hand(rates, mrp.get(code))
+        # one line per MRP in hand when there are two or more; else one line at the stock's MRP (old packs
+        # only = the old MRP), or today's MRP when nothing is in hand
+        lines = [(m, flt(rates[m], 3), "New MRP" if m == fpos_stock.rate_key(mrp.get(code)) else "Old MRP")
+                 for m in have] if len(have) > 1 else [(fpos_stock.default_rate(rates, mrp.get(code)), qty, None)]
+        for rate, q, note in lines:
+            items.append({
+                "item_code": code, "key": f"{code}@{rate}" if note else code, "rate_note": note,
+                "item_name": i.item_name, "uom": i.uom, "image": i.image,
+                "item_group": i.item_group, "mrp": rate, "balance": q, "value": flt(max(q, 0) * rate, 2),
+                "own": cint(i.own), "barcode": i.get("barcode"), "disabled": cint(i.disabled),
+                "decimals": cint(bool(kg) or (i.own and i.uom in fpos_stock.PART_UOMS)),
+                # loose sale: price and stock per kg (e.g. 0.9 of a 5 kg pack = 4.5 kg)
+                "loose": cint(bool(kg)), "kg_per_unit": flt(kg) if kg else None,
+                "rate_per_kg": flt(rate / kg, 2) if kg else None,
+                "balance_kg": flt(q * kg, 3) if kg else None,
+            })
     # billing order: BDF items first, then the shop's own items; in each, the shop's best sellers first
     # (times sold in the last 30 days), items out of stock after those in stock, then A-Z
     sold = dict(frappe.db.sql(
@@ -2699,7 +2721,9 @@ def get_franchise_pos_items():
         group by i.item_code""", (customer, add_days(today(), -30))))
     for x in items:
         x["sold_30d"] = cint(sold.get(x["item_code"]))
-    items.sort(key=lambda x: (x["own"], x["balance"] <= 0, -x["sold_30d"], x["item_name"] or ""))
+    # an item at two MRPs: the old MRP line first (sell the old packs first)
+    items.sort(key=lambda x: (x["own"], x["balance"] <= 0, -x["sold_30d"], x["item_name"] or "",
+                              x["rate_note"] == "New MRP"))
     out["items"] = items
     out["stock_value"] = flt(sum(x["value"] for x in items), 2)
     return out
@@ -2728,8 +2752,15 @@ def get_franchise_own_items():
     """The shop's own items (bought from its own supplier) with MRP and stock, for the "My items" screen."""
     customer = _fpos_franchise(FPOS_OWN_ITEM)
     rows = frappe.get_list(FPOS_OWN_ITEM, filters={"franchise": customer, "merged_into": ["is", "not set"]},
-                           fields=["name", "item_name", "uom", "mrp", "barcode", "disabled"],
+                           fields=["name", "item_name", "uom", "mrp", "barcode", "disabled", "auto_disabled",
+                                   "catalog_item", "item_group", "cost_rate"],
                            order_by="disabled asc, item_name asc", limit_page_length=0)
+    # the common item list: what the shop can pick instead of typing a name (those it has already are left out)
+    have = {r.catalog_item for r in rows if r.catalog_item}
+    catalog = [c for c in frappe.get_list(FPOS_CATALOG, filters={"disabled": 0},
+                                          fields=["name", "item_name", "item_group", "uom", "mrp", "barcode"],
+                                          order_by="item_name asc", limit_page_length=0)
+               if c.name not in have] if frappe.has_permission(FPOS_CATALOG, "read") else []
     balances = fpos_stock.get_balances(customer, items=[r.name for r in rows]) if rows else {}
     recent = frappe.get_list(
         FPOS_OWN_RECEIPT, filters={"franchise": customer, "docstatus": 1},
@@ -2737,19 +2768,37 @@ def get_franchise_own_items():
         limit_page_length=10) if frappe.has_permission(FPOS_OWN_RECEIPT, "read") else []
     return {
         "items": [{"item_code": r.name, "item_name": r.item_name, "uom": r.uom, "mrp": flt(r.mrp),
-                   "barcode": r.barcode, "disabled": cint(r.disabled), "balance": flt(balances.get(r.name), 3),
+                   "barcode": r.barcode, "disabled": cint(r.disabled), "auto_disabled": cint(r.auto_disabled),
+                   "catalog_item": r.catalog_item, "item_group": r.item_group,
+                   "balance": flt(balances.get(r.name), 3), "cost_rate": flt(r.cost_rate),
                    "decimals": cint(r.uom in fpos_stock.PART_UOMS)} for r in rows],
+        "catalog": [{"catalog_item": c.name, "item_name": c.item_name, "item_group": c.item_group, "uom": c.uom,
+                     "mrp": flt(c.mrp), "barcode": c.barcode} for c in catalog],
         "uoms": FPOS_OWN_UOMS,
+        "profit_30d": _fpos_own_profit(customer),
         "recent_receipts": [{"name": r.name, "date": str(r.posting_date), "supplier_name": r.supplier_name,
                              "total_qty": flt(r.total_qty)} for r in recent],
         "access": get_franchise_pos_access(),
     }
 
 
+def _fpos_own_profit(customer):
+    """Own items, last 30 days: sales after discount - what the shop paid. Sales with no purchase rate stand apart."""
+    r = frappe.db.sql(
+        """select sum(if(s.is_return, -1, 1) * if(i.cost_rate > 0, ifnull(i.net_amount, i.amount), 0)),
+            sum(if(s.is_return, -1, 1) * i.qty * ifnull(i.cost_rate, 0)),
+            sum(if(s.is_return, -1, 1) * if(i.cost_rate > 0, 0, ifnull(i.net_amount, i.amount)))
+        from `tabFranchise Sale Item` i join `tabFranchise Sale` s on s.name = i.parent
+        where s.franchise = %s and s.docstatus = 1 and i.item_doctype = %s and s.posting_date >= %s""",
+        (customer, FPOS_OWN_ITEM, add_days(today(), -30)))[0]
+    return {"sales": flt(r[0], 2), "cost": flt(r[1], 2), "profit": flt(flt(r[0]) - flt(r[1]), 2),
+            "no_cost_sales": flt(r[2], 2)}
+
+
 @frappe.whitelist(methods=["POST"])
 def save_franchise_own_item(data):
-    """Add or change one of the shop's own items. data = {item_code (empty = new), item_name, uom, mrp, barcode,
-    disabled, force}. The shop sets its MRP itself; BDF checks it at reconciliation.
+    """Add or change one of the shop's own items. data = {item_code (empty = new), catalog_item, item_name, uom, mrp,
+    barcode, disabled, force}. catalog_item = picked from the common item list: name, group and unit come from it. The shop sets its MRP itself; BDF checks it at reconciliation.
     The same name (any capitals / symbols / word order) is refused. A look-alike name (KISSAN-BREAD-10 vs
     BREAD-KISSHAN-10) is not saved: {similar: [...]} comes back, and the app asks "use that one, or add anyway"
     (force = 1). Look-alikes that still get in are merged by BDF on the desk."""
@@ -2757,10 +2806,13 @@ def save_franchise_own_item(data):
 
     customer = _fpos_franchise(FPOS_OWN_ITEM, "create")
     data = _fpos_json(data)
+    picked = data.get("catalog_item") or None
+    if picked:
+        data["item_name"] = frappe.db.get_value(FPOS_CATALOG, picked, "item_name") or data.get("item_name")
     same = same_item(customer, data.get("item_name"), exclude=data.get("item_code"))
     if same:
         frappe.throw(f"{same.item_name} is already in your items. Use that item.", title="Item already there")
-    if not cint(data.get("force")):
+    if not picked and not cint(data.get("force")):
         alike = similar_items(customer, data.get("item_name"), exclude=data.get("item_code"))
         if alike:
             return {"saved": False, "similar": [{"item_code": o.name, "item_name": o.item_name, "uom": o.uom,
@@ -2772,6 +2824,10 @@ def save_franchise_own_item(data):
         "barcode": (data.get("barcode") or "").strip() or None,
         "disabled": cint(data.get("disabled")),
     }
+    if data.get("cost_rate") is not None:  # not sent by an older app: the saved rate stays
+        values["cost_rate"] = max(flt(data.get("cost_rate")), 0)
+    if picked:
+        values["catalog_item"] = picked
     if data.get("item_code"):
         rows = frappe.get_list(FPOS_OWN_ITEM, filters={"name": data["item_code"], "franchise": customer},
                                pluck="name", limit_page_length=1)
@@ -2789,11 +2845,11 @@ def save_franchise_own_item(data):
 @frappe.whitelist(methods=["POST"])
 def receive_franchise_own_stock(data):
     """Stock of the shop's own items in from its own supplier. data = {supplier_name, remarks,
-    items: [{item_code, qty}]}."""
+    items: [{item_code, qty, cost_rate}]}. cost_rate = paid per unit; empty = the item's last purchase rate."""
     customer = _fpos_franchise(FPOS_OWN_RECEIPT, "create")
     data = _fpos_json(data)
-    items = [{"item_code": r.get("item_code"), "qty": flt(r.get("qty"))} for r in (data.get("items") or [])
-             if r.get("item_code") and flt(r.get("qty")) > 0]
+    items = [{"item_code": r.get("item_code"), "qty": flt(r.get("qty")), "cost_rate": max(flt(r.get("cost_rate")), 0)}
+             for r in (data.get("items") or []) if r.get("item_code") and flt(r.get("qty")) > 0]
     if not items:
         frappe.throw("Enter the quantity of at least one item.")
     doc = frappe.get_doc({
@@ -2807,23 +2863,32 @@ def receive_franchise_own_stock(data):
     return {"name": doc.name, "total_qty": flt(doc.total_qty)}
 
 
-def _fpos_bill(doc):
-    out = _fpos_bill_row(doc)
-    out["franchise_name"] = doc.franchise_name
-    # receipt header for the Bluetooth printer: same as the Franchise Bill print format
-    fr = frappe.db.get_value("Customer", doc.franchise, ["customer_name", "primary_address", "mobile_no", "gstin",
-                                                         "food_license_number"], as_dict=True) or {}
-    out["shop"] = {
-        "name": fr.get("customer_name") or doc.franchise_name,
+def _fpos_shop(franchise):
+    """Receipt header for the printer: same as the Franchise Bill print format."""
+    fr = frappe.db.get_value("Customer", franchise, ["customer_name", "primary_address", "mobile_no", "gstin",
+                                                     "food_license_number"], as_dict=True) or {}
+    return {
+        "name": fr.get("customer_name") or franchise,
         "address": _fpos_receipt_address(fr.get("primary_address")),
         "phone": fr.get("mobile_no"), "gstin": fr.get("gstin"), "fssai": fr.get("food_license_number"),
     }
-    out["footer"] = frappe.db.get_single_value("Franchise POS Settings", "bill_footer")
-    # logo on top of the receipt (Franchise POS Settings): url None = the BDF logo in the app
+
+
+def _fpos_bill_head():
+    """Footer and logo of the printed bill (Franchise POS Settings): logo url None = the BDF logo in the app."""
     logo = frappe.db.get_value("Franchise POS Settings", None, ["print_logo", "bill_logo"], as_dict=True) or {}
     show = logo.get("print_logo")  # None until the settings are saved once: the default is to print it
-    out["logo"] = {"print": 1 if show is None else cint(show), "url": logo.get("bill_logo") or None}
-    out["items"] = [{"item_code": d.item_code, "item_name": d.item_name, "uom": d.uom, "qty": flt(d.qty),
+    return {"footer": frappe.db.get_single_value("Franchise POS Settings", "bill_footer"),
+            "logo": {"print": 1 if show is None else cint(show), "url": logo.get("bill_logo") or None}}
+
+
+def _fpos_bill(doc):
+    out = _fpos_bill_row(doc)
+    out["franchise_name"] = doc.franchise_name
+    out["shop"] = _fpos_shop(doc.franchise)
+    out.update(_fpos_bill_head())
+    out["items"] = [{"item_code": d.item_code, "key": f"{d.item_code}@{fpos_stock.rate_key(d.rate)}",
+                     "item_name": d.item_name, "uom": d.uom, "qty": flt(d.qty),
                      "rate": flt(d.rate), "amount": flt(d.amount), "own": cint(d.item_doctype == FPOS_OWN_ITEM),
                      "weight_kg": flt(d.weight_kg) or None,
                      "rate_per_kg": flt(flt(d.rate) * flt(d.qty) / flt(d.weight_kg), 2) if flt(d.weight_kg) else None,
@@ -2854,12 +2919,25 @@ def _fpos_get_bill(name, customer):
 
 @frappe.whitelist(methods=["POST"])
 def create_franchise_sale(data):
-    """Make a bill. data = {items: [{item_code, qty} or {item_code, weight_kg} for a loose item], buyer_name,
-    buyer_mobile, payment_mode, discount_type (Amount / Percent), discount_value, discount_reason}.
-    The rate is never taken from the app: the server always puts MRP and checks the discount limit."""
+    """Make a bill. data = {items: [{item_code, qty, rate} or {item_code, weight_kg, rate} for a loose item],
+    buyer_name, buyer_mobile, payment_mode, discount_type (Amount / Percent), discount_value, discount_reason}.
+    rate = which MRP when the item is in stock at two (old / new packs). The server only accepts an MRP the shop has
+    stock at (or today's MRP), else it puts the oldest stock's MRP; it always checks the discount limit.
+    client_id = the app's own id of this bill: sent twice (the reply got lost), it is saved once and the same bill
+    comes back. offline = 1: made with no internet and sent later, with sold_at ("YYYY-MM-DD HH:MM:SS"), offline_no
+    and offline_total (as printed), shop (it is refused if another shop is logged in now). If its day was closed in the
+    meantime, it goes on the first open day. Stock, MRP and day rules apply as to any bill."""
     customer = _fpos_franchise(FPOS_SALE, "create")
     data = _fpos_json(data)
-    items = [{"item_code": r.get("item_code"), "qty": flt(r.get("qty")), "weight_kg": flt(r.get("weight_kg"))}
+    if data.get("shop") and data["shop"] != customer:
+        frappe.throw("This bill was made by another shop. Log in as that shop to send it.")
+    client_id = (data.get("client_id") or "").strip()[:60] or None
+    if client_id:
+        done = frappe.db.get_value(FPOS_SALE, {"client_id": client_id, "franchise": customer, "docstatus": 1})
+        if done:
+            return _fpos_bill(_fpos_get_bill(done, customer))
+    items = [{"item_code": r.get("item_code"), "qty": flt(r.get("qty")), "weight_kg": flt(r.get("weight_kg")),
+              "rate": flt(r.get("rate"))}
              for r in (data.get("items") or [])
              if r.get("item_code") and (flt(r.get("qty")) > 0 or flt(r.get("weight_kg")) > 0)]
     if not items:
@@ -2872,8 +2950,19 @@ def create_franchise_sale(data):
         "discount_type": "Percent" if data.get("discount_type") == "Percent" else "Amount",
         "discount_value": flt(data.get("discount_value")),
         "discount_reason": data.get("discount_reason") or None,
+        "client_id": client_id,
         "items": items,
     })
+    if cint(data.get("offline")):
+        sold_at = frappe.utils.get_datetime(data.get("sold_at") or now_datetime())
+        day = fpos_stock.receipt_stock_date(customer, sold_at)  # its own day; if closed since, the next open one
+        if day > getdate(today()):
+            frappe.throw("Today is already closed. This bill will be sent tomorrow.")
+        doc.update({"offline_bill": 1, "offline_no": (data.get("offline_no") or "")[:40] or None,
+                    "offline_total": flt(data.get("offline_total"), 2), "posting_date": day,
+                    "posting_time": sold_at.strftime("%H:%M:%S")})
+        if day != getdate(sold_at):
+            doc.remarks = f"Made offline on {formatdate(sold_at)}, after that day was closed."
     doc.insert()
     doc.submit()
     return _fpos_bill(doc)
@@ -2908,12 +2997,15 @@ def get_franchise_sale(name):
     out = _fpos_bill(doc)
     returned = {}
     if not doc.is_return:
-        returned = dict(frappe.db.sql(
-            """select i.item_code, sum(i.qty) from `tabFranchise Sale Item` i
+        for code, rate, qty in frappe.db.sql(
+            """select i.item_code, i.rate, sum(i.qty) from `tabFranchise Sale Item` i
             join `tabFranchise Sale` s on s.name = i.parent
-            where s.return_against = %s and s.docstatus = 1 and s.is_return = 1 group by i.item_code""", doc.name))
+            where s.return_against = %s and s.docstatus = 1 and s.is_return = 1 group by i.item_code, i.rate""",
+                doc.name):
+            k = f"{code}@{fpos_stock.rate_key(rate)}"
+            returned[k] = returned.get(k, 0) + flt(qty)
     for i in out["items"]:
-        i["returned_qty"] = flt(returned.get(i["item_code"]))
+        i["returned_qty"] = flt(returned.get(i["key"]))
         i["returnable_qty"] = 0 if doc.is_return else flt(i["qty"] - i["returned_qty"], 3)
     last_close = fpos_stock.last_closed_date(customer)
     out["can_return"] = bool(
@@ -2928,18 +3020,20 @@ def get_franchise_sale(name):
 
 @frappe.whitelist(methods=["POST"])
 def return_franchise_sale(name, items=None):
-    """Take a bill back. items = [{item_code, qty}] for a part return; empty = everything that is left.
+    """Take a bill back. items = [{item_code, qty, rate}] for a part return (rate: which line, when the item is on
+    the bill at two MRPs); empty = everything that is left.
     The stock comes back to the franchise and the day's sales go down."""
     customer = _fpos_franchise(FPOS_SALE, "create")
     bill = get_franchise_sale(name)
     if bill["is_return"]:
         frappe.throw("This is already a return.")
-    left = {i["item_code"]: i["returnable_qty"] for i in bill["items"]}
     asked = _fpos_json(items) if items else None
     if asked:
-        rows = [{"item_code": r.get("item_code"), "qty": flt(r.get("qty"))} for r in asked if flt(r.get("qty")) > 0]
+        rows = [{"item_code": r.get("item_code"), "qty": flt(r.get("qty")), "rate": flt(r.get("rate"))}
+                for r in asked if flt(r.get("qty")) > 0]
     else:
-        rows = [{"item_code": c, "qty": q} for c, q in left.items() if q > 0]
+        rows = [{"item_code": i["item_code"], "qty": i["returnable_qty"], "rate": i["rate"]}
+                for i in bill["items"] if i["returnable_qty"] > 0]
     if not rows:
         frappe.throw("Nothing is left to return on this bill.")
     doc = frappe.get_doc({
@@ -2991,15 +3085,27 @@ def get_franchise_day_close(date=None):
             out["blocked_reason"] = "A later day is already closed."
 
     loose = fpos_stock.loose_items(customer)
-    # MRP: the app works out the value of "sold without bill" (billed at MRP when the day closes)
-    mrp = {} if done else fpos_stock.get_mrp([r.item_code for r in rows], day)
+    # one row per item and MRP: old packs and new packs are counted apart (rate_note on both rows).
+    # rate = the row's MRP: the app works out the value of "sold without bill" (billed at it when the day closes)
+    lines = {}
+    for r in rows:
+        lines[r.item_code] = lines.get(r.item_code, 0) + 1
+    mrp = {} if done else fpos_stock.get_mrp([r.item_code for r in rows if not flt(r.get("mrp"))], day, quiet=True)
+    newest = {}
+    for r in rows:
+        if lines[r.item_code] > 1:
+            newest[r.item_code] = max(newest.get(r.item_code, 0), flt(r.get("mrp")))
     out["items"] = [{
-        "item_code": r.item_code, "item_name": r.item_name, "uom": r.uom,
+        "item_code": r.item_code, "key": f"{r.item_code}@{fpos_stock.rate_key(r.get('mrp'))}",
+        "mrp": flt(r.get("mrp")),
+        "rate_note": (("New MRP" if flt(r.get("mrp")) == newest[r.item_code] else "Old MRP")
+                      if lines[r.item_code] > 1 else None),
+        "item_name": r.item_name, "uom": r.uom,
         "own": cint(r.get("item_doctype") == FPOS_OWN_ITEM), "kg_per_unit": loose.get(r.item_code),
         "opening_qty": flt(r.opening_qty), "received_qty": flt(r.received_qty), "sold_qty": flt(r.sold_qty),
         "returned_qty": flt(r.returned_qty), "expected_qty": flt(r.expected_qty),
         "wastage_qty": flt(r.get("wastage_qty")), "missed_qty": flt(r.get("missed_qty")),
-        "rate": flt(mrp.get(r.item_code)),
+        "rate": flt(r.get("mrp")) or flt(mrp.get(r.item_code)),
         "actual_qty": flt(r.get("actual_qty")) if done else flt(r.expected_qty),
         "difference_qty": flt(r.get("difference_qty")),
     } for r in rows]
@@ -3015,7 +3121,8 @@ def get_franchise_day_close(date=None):
 @frappe.whitelist(methods=["POST"])
 def submit_franchise_day_close(data):
     """Close the day. data = {posting_date, remarks, counted_cash, cash_handed_over, cash_remarks,
-    missed_payment_mode (Cash / UPI), items: [{item_code, wastage_qty, missed_qty, actual_qty}]}.
+    missed_payment_mode (Cash / UPI), items: [{item_code, mrp, wastage_qty, missed_qty, actual_qty}]}.
+    mrp = which row, when the item is counted at two MRPs (old / new packs).
     missed_qty = sold without bill: one bill is made for it at MRP. Opening / received / sold / expected cash are always worked
     out by the server."""
     customer = _fpos_franchise(FPOS_CLOSE, "create")
@@ -3030,7 +3137,7 @@ def submit_franchise_day_close(data):
         "cash_handed_over": flt(data.get("cash_handed_over")),
         "cash_remarks": (data.get("cash_remarks") or "").strip() or None,
         "missed_payment_mode": "UPI" if data.get("missed_payment_mode") == "UPI" else "Cash",
-        "items": [{"item_code": r.get("item_code"), "wastage_qty": flt(r.get("wastage_qty")),
+        "items": [{"item_code": r.get("item_code"), "mrp": flt(r.get("mrp")), "wastage_qty": flt(r.get("wastage_qty")),
                    "missed_qty": flt(r.get("missed_qty")), "actual_qty": flt(r.get("actual_qty"))} for r in (data.get("items") or []) if r.get("item_code")],
     })
     doc.insert()
