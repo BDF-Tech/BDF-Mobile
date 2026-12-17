@@ -1,0 +1,56 @@
+{
+ "actions": [],
+ "creation": "2026-12-17 14:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "one_phone_per_employee",
+  "checkin_only_from_app",
+  "max_gps_error"
+ ],
+ "fields": [
+  {
+   "fieldname": "one_phone_per_employee",
+   "fieldtype": "Check",
+   "label": "One phone per employee",
+   "default": "0",
+   "description": "An employee's app login works only on the phone they first logged in with, until someone clicks Reset Login on Employee App Access. Customers are not affected."
+  },
+  {
+   "fieldname": "checkin_only_from_app",
+   "fieldtype": "Check",
+   "label": "Check in only from the BDF app",
+   "default": "0",
+   "description": "Employees can no longer add their own check-in from the desk or the Frappe HR app."
+  },
+  {
+   "fieldname": "max_gps_error",
+   "fieldtype": "Int",
+   "label": "Largest GPS error allowed (metres)",
+   "default": "200",
+   "description": "A check-in is refused when the phone's GPS is less exact than this. 0 = no limit."
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-17 14:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Mobile",
+ "name": "App Access Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "email": 1,
+   "share": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "issingle": 1,
+ "track_changes": 1
+}

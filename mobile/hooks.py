@@ -194,5 +194,7 @@ scheduler_events = {
 }
 # App Error Log: every failed mobile.api call (who, which API, what was sent, the error)
 after_request = ["mobile.app_error_log.after_request"]
-on_login = ["mobile.app_error_log.on_login"]  # App Error Log row with the app version (app logins only)
+# 1) one phone per employee (may stop the login), 2) App Error Log row with the app version. App logins only.
+on_login = ["mobile.app_device.on_login", "mobile.app_error_log.on_login"]
+override_doctype_class = {"Employee Checkin": "mobile.employee_checkin.AppEmployeeCheckin"}
 default_log_clearing_doctypes = {"App Error Log": 30}

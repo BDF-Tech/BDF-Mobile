@@ -1,0 +1,158 @@
+{
+ "actions": [],
+ "creation": "2026-12-17 14:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "employee",
+  "employee_name",
+  "col_a",
+  "user",
+  "allow_any_phone",
+  "locations_section",
+  "locations",
+  "phone_section",
+  "device_name",
+  "device_id",
+  "registered_on",
+  "col_b",
+  "last_login",
+  "last_blocked_on",
+  "last_blocked_device"
+ ],
+ "fields": [
+  {
+   "fieldname": "employee",
+   "fieldtype": "Link",
+   "label": "Employee",
+   "options": "Employee",
+   "reqd": 1,
+   "unique": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "set_only_once": 1
+  },
+  {
+   "fieldname": "employee_name",
+   "fieldtype": "Data",
+   "label": "Employee Name",
+   "fetch_from": "employee.employee_name",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "col_a",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "user",
+   "fieldtype": "Link",
+   "label": "App Login",
+   "options": "User",
+   "fetch_from": "employee.user_id",
+   "read_only": 1
+  },
+  {
+   "fieldname": "allow_any_phone",
+   "fieldtype": "Check",
+   "label": "Can use more than one phone",
+   "default": "0",
+   "description": "Skip the one-phone rule for this employee (testers, managers with a phone and a tablet)."
+  },
+  {
+   "fieldname": "locations_section",
+   "fieldtype": "Section Break",
+   "label": "Check-in Locations",
+   "description": "The employee can check in and check out at any of these. Empty = the location on the Shift Assignment is used."
+  },
+  {
+   "fieldname": "locations",
+   "fieldtype": "Table",
+   "label": "Allowed Locations",
+   "options": "Employee App Location"
+  },
+  {
+   "fieldname": "phone_section",
+   "fieldtype": "Section Break",
+   "label": "Registered Phone",
+   "description": "Filled when the employee first logs in to the app. Use Reset Login to let them register a new phone."
+  },
+  {
+   "fieldname": "device_name",
+   "fieldtype": "Data",
+   "label": "Phone",
+   "read_only": 1,
+   "in_list_view": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "device_id",
+   "fieldtype": "Data",
+   "label": "Phone ID",
+   "read_only": 1,
+   "no_copy": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "registered_on",
+   "fieldtype": "Datetime",
+   "label": "Registered On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "col_b",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "last_login",
+   "fieldtype": "Datetime",
+   "label": "Last App Login",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "last_blocked_on",
+   "fieldtype": "Datetime",
+   "label": "Last Blocked Login",
+   "read_only": 1,
+   "no_copy": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "last_blocked_device",
+   "fieldtype": "Data",
+   "label": "Blocked Phone",
+   "read_only": 1,
+   "no_copy": 1
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-17 14:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Mobile",
+ "name": "Employee App Access",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "delete": 1,
+   "export": 1,
+   "print": 1,
+   "email": 1,
+   "report": 1,
+   "share": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "autoname": "field:employee",
+ "naming_rule": "By fieldname",
+ "title_field": "employee_name",
+ "track_changes": 1,
+ "search_fields": "employee_name,user"
+}

@@ -1270,7 +1270,9 @@ def get_trip_plan_options(date=None):
         order_by="date_and_time asc, creation asc",
         limit_page_length=0,
     )
+    progress = _trip_progress([t.name for t in trips])
     for t in trips:
+        t["progress"] = progress.get(t.name)
         t["date_and_time"] = str(t.date_and_time) if t.date_and_time else None
         t["editable"] = t.workflow_state == "Route Planning" and frappe.has_permission(
             "Vehicle Movement Log", "write", doc=t.name)
@@ -1643,6 +1645,63 @@ def _vml_timeline(doc, history):
     ]
 
 
+def _stop_deliveries(names):
+    """{trip: {invoice or stock entry: its Crate Delivery}}, read with the user's own access; None = no access."""
+    if not frappe.has_permission("Crate Delivery", "read"):
+        return None
+    out = {}
+    if names:
+        for d in frappe.get_list(
+            "Crate Delivery",
+            filters={"vehicle_movement_log": ["in", list(names)], "docstatus": ["<", 2]},
+            fields=["vehicle_movement_log", "sales_invoice", "stock_entry", "docstatus", "crates_delivered",
+                    "crates_returned", "customer_confirmed", "otp_bypassed"],
+            order_by="docstatus asc, creation asc",  # a submitted delivery wins over a draft
+            limit_page_length=0,
+        ):
+            out.setdefault(d.vehicle_movement_log, {})[d.sales_invoice or d.stock_entry] = d
+    return out
+
+
+def _trip_progress(names):
+    """{trip: how many customers are completed / waiting for the OTP / left}. Used by the security screen, the trip
+    schedule and the Command Center, so the numbers match. Called only for trips the user may already read.
+    completed = Crate Delivery submitted; otp_pending = crates entered, customer OTP not given yet.
+    A customer with several invoices counts once, and is completed when all of them are."""
+    names = list(names)
+    if not names:
+        return {}
+    deliveries = _stop_deliveries(names)
+    stops = {n: {} for n in names}
+    crates = dict.fromkeys(names, 0)
+    for d in frappe.get_all("Vehicle Invoice Crate Detail",
+                            filters={"parent": ["in", names], "parenttype": "Vehicle Movement Log",
+                                     "parentfield": "crate_summary"},
+                            fields=["parent", "sales_invoice", "stock_entry", "customer_name", "total_crate_out"],
+                            limit_page_length=0):
+        ref = d.sales_invoice or d.stock_entry
+        if not ref:
+            continue
+        crates[d.parent] += flt(d.total_crate_out)
+        cd = ((deliveries or {}).get(d.parent) or {}).get(ref)
+        state = "left" if not cd else ("completed" if cd.docstatus == 1 else "otp_pending")
+        key = ("customer", d.customer_name) if d.sales_invoice and d.customer_name else ("doc", ref)
+        stops[d.parent].setdefault(key, set()).add(state)
+
+    out = {}
+    for n in names:
+        row = {"visible": deliveries is not None, "total": len(stops[n]), "crates_out": crates[n]}
+        if deliveries is not None:
+            count = {"completed": 0, "otp_pending": 0, "left": 0}
+            for states in stops[n].values():
+                count["left" if "left" in states else "otp_pending" if "otp_pending" in states else "completed"] += 1
+            done = (deliveries.get(n) or {}).values()
+            row.update(count, crates_delivered=sum(flt(d.crates_delivered) for d in done),
+                       crates_returned=sum(flt(d.crates_returned) for d in done))
+        out[n] = row
+    return out
+
+
 @frappe.whitelist()
 def get_security_vmls(scope="today", search=None):
     """scope: today = trips dated today; road = active (loading, gate check, on road, returned not closed)
@@ -1660,7 +1719,8 @@ def get_security_vmls(scope="today", search=None):
     rows = frappe.get_list("Vehicle Movement Log", filters=filters, or_filters=or_filters, fields=VML_LIST_FIELDS,
                            order_by="date_and_time desc, creation desc", limit_page_length=100)
     history = _vml_history([r.name for r in rows if r.workflow_state == "Submitted"])
-    out = [_vml_row(r, history.get(r.name)) for r in rows]
+    progress = _trip_progress([r.name for r in rows])
+    out = [dict(_vml_row(r, history.get(r.name)), progress=progress.get(r.name)) for r in rows]
     if scope == "road":
         out = [r for r in out if r["stage"] != "closed"]
     return out
@@ -1687,6 +1747,8 @@ def get_security_vml(name):
         "remark": doc.remark,
         "invoices": [{"sales_invoice": d.sales_invoice, "stock_entry": d.stock_entry, "customer_name": d.customer_name,
                       "crates_out": flt(d.total_crate_out), "balance": flt(d.balance_crate)} for d in doc.crate_summary],
+        "invoice_count": len({d.sales_invoice for d in doc.crate_summary if d.sales_invoice}),
+        "stock_entry_count": len({d.stock_entry for d in doc.crate_summary if d.stock_entry}),
         "loose_crates": [{"crate": d.crate_item, "crates_out": flt(d.crates_out), "balance": flt(d.balance)}
                          for d in doc.loose_crate_detail],
         "security_crates_in": flt(doc.get("security_total_crates_in")),
@@ -1696,7 +1758,61 @@ def get_security_vml(name):
                           "from_driver": d.from_driver, "to_driver": d.to_driver, "from_vehicle": d.from_vehicle,
                           "to_vehicle": d.to_vehicle, "reason": d.reason} for d in (doc.get("crew_changes") or [])],
     })
+    _security_crate_check(doc, out)
+    out["progress"] = _trip_progress([doc.name]).get(doc.name)
     return out
+
+
+def _security_crate_check(doc, out):
+    """For the gate: what the driver says each customer gave back (Crate Delivery, read with the user's own access),
+    and one crate account for the trip: out, should come back, counted at the gate, short / extra."""
+    deliveries = _stop_deliveries([doc.name])
+    out["driver_returns_visible"] = deliveries is not None
+    returns = (deliveries or {}).get(doc.name) or {}
+    for row in out["invoices"]:
+        d = returns.get(row["sales_invoice"] or row["stock_entry"])
+        row.update({
+            "delivered": flt(d.crates_delivered) if d else None,
+            "returned": flt(d.crates_returned) if d else None,  # None = driver has not recorded this stop
+            "confirmed": bool(d and d.customer_confirmed and not d.otp_bypassed),
+            "otp_pending": bool(d and d.docstatus == 0),  # crates entered, customer OTP not given yet
+        })
+
+    counted = doc.workflow_state in ("Vehicle Returned", "Completed") or bool(doc.get("security_loose_crate_entries")) \
+        or flt(doc.get("security_total_crates_in")) > 0
+    inv_out = sum(r["crates_out"] for r in out["invoices"])
+    inv_back = sum(r["returned"] or 0 for r in out["invoices"])
+    stops_done = sum(1 for r in out["invoices"] if r["returned"] is not None)
+    rows = [{
+        "label": "Invoice + stock entry crates",
+        "out": inv_out,
+        # what the driver says customers gave back; only a sure figure once every stop is recorded
+        "expected": inv_back if out["driver_returns_visible"] and stops_done == len(out["invoices"]) else None,
+        "driver_back": inv_back if out["driver_returns_visible"] else None,
+        "counted": flt(doc.get("security_total_crates_in")) if counted else None,
+    }]
+    loose_in = {}
+    for r in out["security_loose_in"]:
+        loose_in[r["crate"]] = loose_in.get(r["crate"], 0) + r["crates_in"]
+    loose_out = {}
+    for r in out["loose_crates"]:
+        loose_out[r["crate"]] = loose_out.get(r["crate"], 0) + r["crates_out"]
+    for crate in list(loose_out) + [c for c in loose_in if c not in loose_out]:
+        rows.append({
+            "label": f"Loose · {crate}",
+            "out": loose_out.get(crate, 0),
+            "expected": loose_out.get(crate, 0),  # loose crates all come back
+            "counted": loose_in.get(crate, 0) if counted else None,
+        })
+    for r in rows:
+        r["diff"] = flt(r["counted"] - r["expected"]) if r["counted"] is not None and r["expected"] is not None else None
+    total = {k: sum(r[k] for r in rows if r[k] is not None) for k in ("out", "counted")}
+    total["expected"] = sum(r["expected"] for r in rows) if all(r["expected"] is not None for r in rows) else None
+    total["counted"] = total["counted"] if counted else None
+    total["diff"] = sum(r["diff"] for r in rows if r["diff"] is not None) if counted else None
+    total["diff"] = total["diff"] if all(r["diff"] is not None for r in rows) else None
+    out["crate_ledger"] = {"rows": rows, "total": total, "counted": counted,
+                           "stops": len(out["invoices"]), "stops_recorded": stops_done}
 
 
 @frappe.whitelist()
@@ -2306,6 +2422,44 @@ def _hhmm(seconds):
     return f"{seconds // 3600}:{(seconds % 3600) // 60:02d}"
 
 
+def _last_punch(employee):
+    """The latest check-in / out of the last 16 hours (so a night shift can check out the next morning)."""
+    rows = frappe.get_list("Employee Checkin", filters={
+        "employee": employee, "time": [">=", frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=-16)],
+    }, fields=["time", "log_type"], order_by="time desc", limit_page_length=1)
+    return rows[0] if rows else None
+
+
+@frappe.whitelist(methods=["POST"])
+def employee_punch(log_type, latitude=None, longitude=None, accuracy=None, is_mocked=0):
+    """Check in / out from the app: the logged-in employee only, on their registered phone, at an allowed location.
+    The time is the server's. Saved with the employee's own permission on Employee Checkin."""
+    from frappe.utils import cint, get_datetime, now_datetime
+    from mobile.app_device import check_phone, setting
+    emp = _my_employee()
+    if log_type not in ("IN", "OUT"):
+        frappe.throw("Choose check-in or check-out.")
+    if setting("one_phone_per_employee"):
+        check_phone(emp.name, frappe.session.user)
+    if cint(is_mocked):
+        frappe.throw("Your phone is sending a fake location. Turn off the fake GPS app and try again.")
+    if not flt(latitude) or not flt(longitude):
+        frappe.throw("Location (GPS) is required. Please turn on location and try again.")
+    limit = cint(setting("max_gps_error"))
+    if limit and flt(accuracy) > limit:
+        frappe.throw("GPS is weak here. Stand near a window or outside for a few seconds and try again.")
+    last = _last_punch(emp.name)
+    if last and last.log_type == log_type and (now_datetime() - get_datetime(last.time)).total_seconds() < 120:
+        frappe.throw("Already saved at {0}.".format(get_datetime(last.time).strftime("%I:%M %p")))
+
+    doc = frappe.new_doc("Employee Checkin")
+    doc.update({"employee": emp.name, "log_type": log_type, "time": now_datetime(),
+                "latitude": flt(latitude), "longitude": flt(longitude)})
+    doc.flags.from_bdf_app = True
+    doc.insert()
+    return {"name": doc.name, "log_type": log_type, "time": get_datetime(doc.time).strftime("%H:%M"), "location": doc.device_id}
+
+
 @frappe.whitelist()
 def get_my_attendance(month=None):
     """month = 'YYYY-MM' (default: this month). Returns today's shift + punches and the month's attendance."""
@@ -2346,6 +2500,17 @@ def get_my_attendance(month=None):
         if end:
             worked = _hhmm((get_datetime(end) - get_datetime(first_in)).total_seconds())
 
+    # --- the check-in button: what comes next, and where it is allowed
+    checkin = None
+    if can_checkin and frappe.has_permission("Employee Checkin", "create"):
+        from mobile.employee_checkin import allowed_locations
+        latest = _last_punch(emp.name)
+        checkin = {
+            "next": "OUT" if latest and latest.log_type == "IN" else "IN",
+            "locations": [{"name": l.location_name or l.name, "latitude": l.latitude, "longitude": l.longitude,
+                           "radius": l.checkin_radius} for l in allowed_locations(emp.name)],
+        }
+
     # --- the month's attendance
     can_att = bool(frappe.has_permission("Attendance", "read"))
     days, counts, late, early = [], {s: 0 for s in ATTENDANCE_STATUSES}, 0, 0
@@ -2379,6 +2544,7 @@ def get_my_attendance(month=None):
             "punches": len(punches),
             "worked": worked,
             "status": today_status,
+            "checkin": checkin,
         },
         "month": {
             "month": first.strftime("%Y-%m"),
@@ -2442,9 +2608,32 @@ def get_admin_overview():
         out["by_group"] = {r.complaint_from or "Customer": int(r.n) for r in rows}
         return out
 
+    def trips():
+        # today's vehicles: where each one is (Vehicle Movement Log) and how many customers are completed / left
+        rows = frappe.get_list(
+            "Vehicle Movement Log",
+            filters={"date_and_time": ["between", [f"{day} 00:00:00", f"{day} 23:59:59"]],
+                     "workflow_state": ["not in", VML_HIDDEN_STATES]},
+            fields=VML_LIST_FIELDS, order_by="date_and_time asc, creation asc", limit_page_length=0)
+        history = _vml_history([r.name for r in rows if r.workflow_state == "Submitted"])
+        progress = _trip_progress([r.name for r in rows])
+        out = [dict(_vml_row(r, history.get(r.name)), progress=progress.get(r.name)) for r in rows]
+        total = {k: sum((t["progress"] or {}).get(k) or 0 for t in out)
+                 for k in ("total", "completed", "otp_pending", "left", "crates_out")}
+        total["visible"] = all((t["progress"] or {}).get("visible") for t in out)
+        return {
+            "trips": len(out),
+            "vehicles": len({r.vehicle for r in rows if r.vehicle}),
+            "stages": [{"stage": k, "label": label, "count": sum(1 for t in out if t["stage"] == k)}
+                       for k, label in VML_STAGES],
+            "progress": total,
+            "rows": out,
+        }
+
     return {
         "date": day,
         "company": company,
+        "trips": _admin_block(trips),
         "sales_returns": _admin_block(sales_returns),
         "sales_invoices": _admin_block(sales_invoices),
         "attendance": _admin_block(attendance),
