@@ -2434,7 +2434,7 @@ def _last_punch(employee):
 def employee_punch(log_type, latitude=None, longitude=None, accuracy=None, is_mocked=0):
     """Check in / out from the app: the logged-in employee only, on their registered phone, at an allowed location.
     The time is the server's. Saved with the employee's own permission on Employee Checkin."""
-    from frappe.utils import cint, get_datetime, now_datetime
+    from frappe.utils import cint, format_datetime, get_datetime, now_datetime
     from mobile.app_device import check_phone, setting
     emp = _my_employee()
     if log_type not in ("IN", "OUT"):
@@ -2449,8 +2449,13 @@ def employee_punch(log_type, latitude=None, longitude=None, accuracy=None, is_mo
     if limit and flt(accuracy) > limit:
         frappe.throw("GPS is weak here. Stand near a window or outside for a few seconds and try again.")
     last = _last_punch(emp.name)
-    if last and last.log_type == log_type and (now_datetime() - get_datetime(last.time)).total_seconds() < 120:
-        frappe.throw("Already saved at {0}.".format(get_datetime(last.time).strftime("%I:%M %p")))
+    # never two check-ins (or two check-outs) in a row, even from an old screen
+    if last and last.log_type == log_type:
+        at = format_datetime(last.time, "d MMM, hh:mm a")
+        frappe.throw(f"You are already checked in since {at}. Please check out." if log_type == "IN"
+                     else f"You have already checked out at {at}.")
+    if log_type == "OUT" and not last:
+        frappe.throw("You have not checked in yet. Please check in first.")
 
     doc = frappe.new_doc("Employee Checkin")
     doc.update({"employee": emp.name, "log_type": log_type, "time": now_datetime(),
@@ -2507,6 +2512,7 @@ def get_my_attendance(month=None):
         latest = _last_punch(emp.name)
         checkin = {
             "next": "OUT" if latest and latest.log_type == "IN" else "IN",
+            "since": str(latest.time) if latest and latest.log_type == "IN" else None,
             "locations": [{"name": l.location_name or l.name, "latitude": l.latitude, "longitude": l.longitude,
                            "radius": l.checkin_radius} for l in allowed_locations(emp.name)],
         }
